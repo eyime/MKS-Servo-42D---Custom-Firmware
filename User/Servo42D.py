@@ -42,7 +42,7 @@ class Servo42D:
     OD_MOTOR_PHASEA_INVERTED = 0x017
     OD_MOTOR_PHASEB_INVERTED = 0x018
     OD_MOTOR_PHASES_SWAPPED = 0x019
-    OD_MOTOR_CONTROL_LOOP_PS = 0x01A
+    OD_MOTOR_TIME_LOOP = 0x01A
     OD_MOTOR_PID_POS_KP = 0x01B
     OD_MOTOR_PID_POS_KI = 0x01C
     OD_MOTOR_PID_POS_KD = 0x01D
@@ -321,8 +321,8 @@ class Servo42D:
 
     # get the actual motor velocity in RPM
     def GetVelocityRPM(self, NodeID):
-        # read motor velocity in RPM, int16
-        (MotorVel, err) = self.ReadMem(NodeID, self.OD_MOTOR_VEL_RPM, False, True)
+        # read motor velocity in RPM, float
+        (MotorVel, err) = self.ReadMem(NodeID, self.OD_MOTOR_VEL_RPM, True)
         return MotorVel
 
     # get the actual motor currents Id and Iq
@@ -493,8 +493,8 @@ class Servo42D:
         # read motor position in pulses, int64
         (MotorPulses, error) = self.ReadMem(nID, self.OD_MOTOR_POS_PULSES, False, True)
         print("MotorPulses is:", MotorPulses)
-        # read motor velocity in RPM, int16
-        (MotorVel, error) = self.ReadMem(nID, self.OD_MOTOR_VEL_RPM, False, True)
+        # read motor velocity in RPM, float
+        (MotorVel, error) = self.ReadMem(nID, self.OD_MOTOR_VEL_RPM, True, False)
         print("MotorVel is:", MotorVel)
         # read motor current Id in mA, float
         (MotorId, error) = self.ReadMem(nID, self.OD_MOTOR_CURRENT_ID_MA, True, False)
@@ -512,9 +512,9 @@ class Servo42D:
         (PhSwapp, error) = self.ReadMem(nID, self.OD_MOTOR_PHASES_SWAPPED, False, True)
         print("PhSwapp Iq is:", PhSwapp)
         print("** Motor Control PID Parameters **")
-        # read motor control prescaler, uint8
-        (MotorControlPrs, error) = self.ReadMem(nID, self.OD_MOTOR_CONTROL_LOOP_PS, False, False)
-        print("MotorControlPrs is:", MotorControlPrs)
+        # read motor time between loops, float, read only
+        (MotorTimeLoop, error) = self.ReadMem(nID, self.OD_MOTOR_TIME_LOOP, True, False)
+        print("MotorTimeLoop is:", MotorTimeLoop)
 
         print("   PID in Position")
         # read motor Position PID Kp, float
@@ -731,7 +731,6 @@ class Servo42D:
             if Error == 1:
                 print("Error while Identifying Motor")
                 print("Errorcode is:", CMStat)
-                return
             # Check still running
             if Enabled == 1:
                 time.sleep(1)
@@ -827,3 +826,22 @@ class Servo42D:
         print("OVERRUN 3 is:", Output3)
         (Output4, Error) = self.ReadMem(NodeID, self.OD_MOTOR_OUPUT_4, True, False)
         print("OVERRUN 4 is:", Output4)
+
+    def TestLoops(self, NodeID):
+        # send command to check how time consume each loop
+        self.SendCommand(NodeID, self.MOT_COMMAND_CHECK_LOOP)
+        # make "noise" printing OD
+        self.PrintOD(NodeID)
+        # print results
+        # read time in current controller
+        (TimeCurrent, err) = self.ReadMem(NodeID, self.OD_MOTOR_OUPUT_1, True)
+        print("Current Loop each :", TimeCurrent, " us")
+        # read time in velocity controller
+        (TimeVel, err) = self.ReadMem(NodeID, self.OD_MOTOR_OUPUT_2, True)
+        print("Velocity Loop each :", TimeVel, " us")
+        # read time in position controller
+        (TimePos, err) = self.ReadMem(NodeID, self.OD_MOTOR_OUPUT_3, True)
+        print("Position Loop each :", TimePos, " us")
+        # read time in profile position controller
+        (TimePPos, err) = self.ReadMem(NodeID, self.OD_MOTOR_OUPUT_4, True)
+        print("Prof. Pos. Loop each :", TimePPos, " us")
