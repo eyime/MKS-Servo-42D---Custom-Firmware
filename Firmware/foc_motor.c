@@ -115,7 +115,7 @@ int64_t  motor_position_long;     // absolute position in pulses
 uint16_t motor_pp_maxvel;         // User defined maximun velocity (RPM) in Profile Position
 uint16_t motor_pp_tacel;          // User defined aceleration time (ms) in Profile Position
 // Actual velocity
-int16_t  motor_velocity_RPM;      // computed filtered velocity in RPM
+float    motor_velocity_RPM;      // computed filtered velocity in RPM
 // Motor operational variables
 float    motor_pos_rad;           // position in radians, just one turn (0 - 2 _PI)
 float    motor_pos_elect;         // motor electrical angle, in range (0 - 2PI)
@@ -125,7 +125,6 @@ float    motor_vel_rps;           // filtered velocity in rad/s
 float    Id, Iq;                  // Current after clark transformation
 float    Idf, Iqf;                // Filtered current values
 // Control Loop Local Variables
-uint8_t motor_control_prescaler;  // Reduce control loop frequency (position and velocity)
 int64_t motor_setpoint_pos;       // Position setpoint, from user input or position loop
 float motor_setpoint_vel;         // Velocity Setpoint, from user input or position loop
 float motor_setpoint_curr;        // Current Iq setpoint for FOC loop
@@ -237,7 +236,7 @@ void motor_init(Motor_OD_Entry_t *motor_dictionary) {
 	motor_dictionary[OD_MOTOR_POS_PULSES].RdWrAtt = ATTR_READ;
 	// Actual velocity in RPM
 	motor_dictionary[OD_MOTOR_VEL_RPM].ptrData = &motor_velocity_RPM;
-	motor_dictionary[OD_MOTOR_VEL_RPM].MemSize = MEM_SZ_16;
+	motor_dictionary[OD_MOTOR_VEL_RPM].MemSize = MEM_SZ_FLOAT;
 	motor_dictionary[OD_MOTOR_VEL_RPM].RdWrAtt = ATTR_READ;
 	// Actual Id current in mA,
 	motor_dictionary[OD_MOTOR_CURRENT_ID_MA].ptrData = (void*) &Idf;
@@ -251,10 +250,10 @@ void motor_init(Motor_OD_Entry_t *motor_dictionary) {
 	// Motor PhaseB inverted
 	// Motor PhaseA and PhaseB swapped
 	// All are set in "foc_adc.c"
-	// Adjust control loop prescaler
-	motor_dictionary[OD_MOTOR_CONTROL_LOOP_PS].ptrData = (void*) &motor_control_prescaler;
-	motor_dictionary[OD_MOTOR_CONTROL_LOOP_PS].MemSize = MEM_SZ_8;
-	motor_dictionary[OD_MOTOR_CONTROL_LOOP_PS].RdWrAtt = ATTR_RW;
+	// Time between each control loop
+	motor_dictionary[OD_MOTOR_TIME_LOOP].ptrData = (void*) &motor_loop_Ts;
+	motor_dictionary[OD_MOTOR_TIME_LOOP].MemSize = MEM_SZ_FLOAT;
+	motor_dictionary[OD_MOTOR_TIME_LOOP].RdWrAtt = ATTR_READ;
 
 	// PID Values
 
@@ -437,14 +436,12 @@ void motor_check_data() {
 	motor_current_err = 0;
 	motor_setpoint_curr = 0;
 	motor_overcurrent_counter = 0;
-	// Default prescaler for position and velocity is 2
-	motor_control_prescaler = 2;
 	// Default propile position velocity is 1000 RPM
 	motor_pp_maxvel = 1000;
 	// Default profile position acceleration time is 500 ms
 	motor_pp_tacel = 500;
-	// default control loop time sampling 200 us
-	motor_loop_Ts = 200;
+	// default control sampling time in us
+	motor_loop_Ts = 110;
 
 	// Get actual voltage from ADC 
 	// Actual voltage applied to PCB
@@ -624,8 +621,7 @@ void motor_update_inputs() {
 			motor_control_status = MOT_ERROR_OVERCURRENT;
 		}
 	} else {
-		motor_overcurrent_counter--;
-		if (motor_overcurrent_counter < 0) motor_overcurrent_counter = 0;
+		if (--motor_overcurrent_counter < 0) motor_overcurrent_counter = 0;
 	}
 	
 	//
@@ -645,9 +641,9 @@ void motor_update_inputs() {
 	//
 
 	// filter motor velocity in rad/s
-	motor_vel_rps = LPF_Compute( &LPFVelocity, _2PI * ((float)delta) / (motor_encoder_PPR * 100.0e-6f) );
+	motor_vel_rps = LPF_Compute( &LPFVelocity, _2PI * ((float)delta) / (motor_encoder_PPR * motor_loop_Ts*1.0e-6f) );
 	// filtered motor velocity in RPM a human redable value
-	motor_velocity_RPM = (int16_t) (motor_vel_rps * 30.0f / _PI);
+	motor_velocity_RPM = motor_vel_rps * 30.0f / _PI;
 }
 
 
@@ -690,8 +686,8 @@ void motor_current_loop() {
 	motor_Uq = PID_Compute( &PIDCurrent_Q, motor_current_err );
 	motor_Ud = PID_Compute( &PIDCurrent_D, -Idf );
 	// Lag compensation ....
-	//motor_Uq += Idf * motor_vel_rps * motor_param_pp * motor_param_Ld;
-	//motor_Ud -= motor_setpoint_curr * motor_vel_rps * motor_param_pp * motor_param_Lq;
+	motor_Uq += Idf * motor_vel_rps * motor_param_pp * motor_param_Ld;
+	motor_Ud -= motor_setpoint_curr * motor_vel_rps * motor_param_pp * motor_param_Lq;
 	// If enabled, then apply voltage to coils
 	if ( motor_enabled ) {
 		// set the voltages in hardware, limiting values applied
@@ -769,8 +765,10 @@ void motor_control_loop() {
 			motor_setpoint_curr = ((float)motor_user_desired) / 1000.0f;
 			// current controller
 			motor_current_loop();
-			// check when reaching max allowed current
-			if ( fabsf(Iqf) >= fabsf(motor_setpoint_curr) ) {
+			// write time
+			motor_output_2 = ((float) time_get_us()) / 1000.0f;
+			// check when reaching max allowed current after 500 ms
+			if ( (motor_output_2 - motor_output_1 > 500.0f ) && ( fabsf(Iqf) >= fabsf(1.1f*motor_setpoint_curr) ) ) {
 				// job done
 				motor_control_status |= 0b10000;
 				// reset encoder
@@ -781,11 +779,10 @@ void motor_control_loop() {
 				// No setpoint
 				motor_user_desired = 0;
 			} else {
-				// job not done
+				// still working
 				motor_control_status &= 0b01111;
 			}
 			// check timeout
-			motor_output_2 = ((float) time_get_us()) / 1000.0f;
 			if ( motor_output_2 - motor_output_1 > 120000.0f ) {
 				// error: timeout
 				set_motor_error( MOT_ERROR_TIMEOUT );
@@ -803,8 +800,8 @@ void motor_control_loop() {
 			motor_velocity_loop();
 			// current controller
 			motor_current_loop();
-			// check if switch is ON (PA12)
-			if ( GPIO_ReadInputDataBit(GPIOA, GPIO_PIN_12) == Bit_SET ) {
+			// check if switch is ON, then (PA12) bit is OFF
+			if ( GPIO_ReadInputDataBit(GPIOA, GPIO_PIN_12) == Bit_RESET ) {
 				// job done
 				motor_control_status |= 0b10000;
 				// reset encoder
@@ -815,7 +812,7 @@ void motor_control_loop() {
 				// No setpoint
 				motor_user_desired = 0;
 			} else {
-				// job not done
+				// still working
 				motor_control_status &= 0b01111;
 			};
 			// check timeout
@@ -1259,7 +1256,8 @@ void motor_identify_R_L( float factor ) {
 	}
 
 	// Compute Resistance
-	motor_output_1 = 2.0f*voltage / ( factor * IR );
+	float resistance = 2.0f*voltage / ( factor * IR );
+	motor_output_1 = 2.0f*resistance;
 	// save motor resistance if not set
 	if ( motor_param_R <= 0.0f) motor_param_R = motor_output_1;
 	
@@ -1327,9 +1325,9 @@ void motor_identify_R_L( float factor ) {
 				dt = (t1 - t0)/1000000.0f;
 
 				// error, quadrature current is greater than expected ... or resistance value is too low than expected
-				if ( (IR_d - I0_d) > 0.0f && (voltage - motor_output_1 * (IR_d - I0_d)) > 0.0f ) {
+				if ( (IR_d - I0_d) > 0.0f && (voltage - resistance * (IR_d - I0_d)) > 0.0f ) {
 					// Compute inductance
-					inductanced += fabsf( -(motor_output_1* dt) / logf(( voltage - motor_output_1 * (IR_d - I0_d)) / voltage ) )/ factor;
+					inductanced += fabsf( -(resistance* dt) / logf(( voltage - resistance * (IR_d - I0_d)) / voltage ) )/ factor;
 					
 					// sum measured currents for average
 					sumIq += IR_q - I0_q;
@@ -1343,7 +1341,7 @@ void motor_identify_R_L( float factor ) {
 			inductanced /= cycles;
 			// Filtered measured inductance, first two value not filtered
 			Ltemp = i < 2 ? inductanced : Ltemp * 0.6 + inductanced * 0.4;			
-			timeconstant = fabsf(Ltemp / motor_output_1); // Timeconstant of an RL circuit (L/R) 
+			timeconstant = fabsf(Ltemp / resistance); // Timeconstant of an RL circuit (L/R) 
 		
 			// Wait as long as possible (due to limited timing accuracy & sample rate), but as short as needed (while the current still changes)
       risetime_us = fmin( fmax( risetime_us * 0.6f + 0.4f * 1000000.0f * 0.6f * timeconstant, 100.0f ), 10000.0f);
@@ -1450,9 +1448,12 @@ void motor_identify_R_L( float factor ) {
 	motor_update_status();
 }
 
+//
+// Functions for tuning PID
+//
+
+//
 // Tune Current Controller
-// WARNING:
-// User should call this function after identifying the motor parameters: R, Ld, Lq
 void motor_tune_PID_current() {
 	float Kp, Ki;
 	// Warning: bandwidth (or fc) is in rad/s
@@ -1464,18 +1465,18 @@ void motor_tune_PID_current() {
 	// PID current Q values
 	Kp = motor_param_Lq * (_2PI*bandwidth);
 	Ki = motor_param_R  * (_2PI*bandwidth);
-	PID_Init(&PIDCurrent_Q, Kp, Ki, 0.0f, motor_loop_Ts/1.0e6f, 0.0f, 0.0f, motor_param_maxV);
+	PID_Init(&PIDCurrent_Q, Kp, Ki, 0.0f, motor_loop_Ts*1.0e-6f, 0.0f, 0.0f, motor_param_maxV);
 	// PID current D values
   Kp = motor_param_Ld * (_2PI*bandwidth);
   Ki = motor_param_R  * (_2PI*bandwidth);
-	PID_Init(&PIDCurrent_D, Kp, Ki, 0.0f, motor_loop_Ts/1.0e6f, 0.0f, 0.0f, motor_param_maxV);
+	PID_Init(&PIDCurrent_D, Kp, Ki, 0.0f, motor_loop_Ts*1.0e-6f, 0.0f, 0.0f, motor_param_maxV);
 	// Low Pass Filter in Current:
 	// Increase bandwidth to 5 when computing first order time constant Tf
 	// Increasing banddwidh is similar to reducing constatnt time
 	// Tf = 1 / ( 2 pi fc )
 	// This is because the low pass filter introduce a delay as 5 Tf
-	LPF_Init( &LPFCurrentD, 1.0f/(5.0f*_2PI*bandwidth), motor_loop_Ts/1.0e6f );
-  LPF_Init( &LPFCurrentQ, 1.0f/(5.0f*_2PI*bandwidth), motor_loop_Ts/1.0e6f );
+	LPF_Init( &LPFCurrentD, 1.0f/(5.0f*_2PI*bandwidth), motor_loop_Ts*1.0e-6f );
+  LPF_Init( &LPFCurrentQ, 1.0f/(5.0f*_2PI*bandwidth), motor_loop_Ts*1.0e-6f );
 	
 	// Needed for lag compensation ......
 	// Low Pass Filter in Velocity:
@@ -1483,7 +1484,7 @@ void motor_tune_PID_current() {
 	// frec_hz  = frec_rps / (2PI) = motor_param_maxW / 60
 	// Fcutoff  = 5 FrecHz = 5*motor_param_maxW/60
 	// Tf = 1 / ( 2PI Fc ) = 6 / ( PI*motor_param_maxW )
-	LPF_Init( &LPFVelocity, 6.0f/( _PI*motor_param_maxW ), motor_loop_Ts/1.0e6f );
+	LPF_Init( &LPFVelocity, 6.0f/( _PI*motor_param_maxW ), motor_loop_Ts*1.0e-6f );
 	
 	// update status
 	motor_error = 0;
@@ -1497,8 +1498,6 @@ void motor_tune_PID_current() {
 
 //
 // Tune Velocity PID
-// WARNING:
-// This function should be called after setting correctly motor parameters: R, L, Max Voltage and Max Current
 void motor_tune_PID_velocity() {
 	// no user setpoint
 	motor_user_desired = 0.0;
@@ -1592,9 +1591,6 @@ void motor_tune_PID_velocity() {
 
 //
 // Tune Position PID
-// WARNING:
-// This function should be called after setting correctly motor parameters: R, L, Max Voltage and Max Current
-// and tunning Velocity PID
 void motor_tune_PID_position() {
 	// no user setpoint
 	motor_user_desired = 0.0;
@@ -1696,7 +1692,12 @@ void motor_tune_PID_position() {
 	motor_user_desired = 0;
 }
 
-// measure time 
+//
+// Test each loop and compute time-loop
+//
+
+//
+// measure time for each loop
 void motor_measure_loops() {
 	// variables
 	int i;
@@ -1823,7 +1824,11 @@ void motor_measure_loops() {
 	motor_update_status();
 }
 
-// Process User Command ...
+//
+// The main function for processing user input
+//
+
+// Process User Command
 void motor_command_loop() {
 	
 	// Is there a new command ? or (motor_command != 0)
@@ -1921,7 +1926,7 @@ void motor_command_loop() {
 				// Reset path-planing to zero
 				if ( motor_control_mode == PROF_POS_CONTROLLER ) {
 					// set path-planning to constant position -> 0
-					PP_Init( motor_position_long, motor_position_long, time_get_us()+100, (float)motor_pp_maxvel, (float)motor_pp_tacel );
+					PP_Init( motor_position_long, motor_user_desired, time_get_us()+100, (float)motor_pp_maxvel, (float)motor_pp_tacel );
 				}
 			  // Erase command
 			  motor_command = 0;
@@ -1953,7 +1958,7 @@ void motor_command_loop() {
 					// Reset path planning for profile position controller
 					if ( motor_control_mode == PROF_POS_CONTROLLER ) {
 						motor_user_desired = motor_position_long;
-						PP_Init( motor_position_long, motor_position_long, time_get_us()+100, (float)motor_pp_maxvel, (float)motor_pp_tacel );
+						PP_Init( motor_position_long, motor_user_desired, time_get_us()+100, (float)motor_pp_maxvel, (float)motor_pp_tacel );
 					}
 				}
 				// update motor control
@@ -2070,7 +2075,7 @@ void motor_command_loop() {
 			  // reset command
 			  motor_command = 0;
 		    break;
-			
+
 			case MOT_COMMAND_RESTORE_DATA:
 				// disable motor
 				motor_enabled = 0;
