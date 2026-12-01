@@ -489,6 +489,11 @@ int main() {
 	
 	// Led always on, it will off when error occurs
 	GPIO_SetBits( GPIOD, GPIO_PIN_0 );
+	
+	// Time between loops
+	int time_loops = (int) *((float*)object_dictionary[OD_MOTOR_TIME_LOOP].ptrData);
+	// wait for next loop
+	int main_wait;
 
 	// While 
 	while (true) {
@@ -498,8 +503,8 @@ int main() {
 		motor_control_loop();
 		// proccess command from user
 		motor_command_loop();
-		// wait for 100 us between loops
-		int16_t main_wait = 100 - (int16_t)(time_get_us() - main_start);
+		// wait for next loop
+		main_wait = time_loops - (int)(time_get_us() - main_start);
 		if ( main_wait > 0 ) time_delay_us( main_wait );
 	}
 
